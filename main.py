@@ -61,28 +61,32 @@ def format_docs(docs):
     return "\n\n".join(d.page_content for d in docs)
 
 #  CHAT LOOP: rewrite -> retrieve -> answer -> show sources -> save history 
-history = []
-while True:
-    q = input("\nAsk (or 'exit'): ")
-    if q.lower() == "exit":
-        break
+if __name__ == "__main__":
+    history = []
+    while True:
+        q = input("\nAsk (or 'exit'): ")
+        if q.lower() == "exit":
+            break
 
-    try:
-        standalone = rewrite_chain.invoke({"history": history, "question": q}) if history else q
-        docs = retriever.invoke(standalone)
-        answer = answer_chain.invoke({
-            "context": format_docs(docs),
-            "history": history,
-            "question": q,
-        })
-    except GoogleAPIError as e:
-        print(f"\nAPI temporary error (try again in a moment): {e}")
-        continue
+        try:
+            if history:
+                standalone = rewrite_chain.invoke({"history": history, "question": q})
+            else:
+                standalone = q
+            docs = retriever.invoke(standalone)
+            answer = answer_chain.invoke({
+                "context": format_docs(docs),
+                "history": history,
+                "question": q,
+            })
+        except GoogleAPIError as e:
+            print(f"\nAPI temporary error (try again in a moment): {e}")
+            continue
 
-    print(answer)
-    pages = sorted({d.metadata.get("page", 0) + 1 for d in docs})
-    print(f"\nSources: pages {pages}")
+        print(answer)
+        pages = sorted({d.metadata.get("page", 0) + 1 for d in docs})
+        print(f"\nSources: pages {pages}")
 
-    history.append(HumanMessage(q))
-    history.append(AIMessage(answer))
-    history = history[-8:]
+        history.append(HumanMessage(q))
+        history.append(AIMessage(answer))
+        history = history[-8:]
