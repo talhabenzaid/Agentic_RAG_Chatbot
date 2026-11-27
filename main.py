@@ -11,6 +11,9 @@ from langchain_core.messages import HumanMessage, AIMessage
 from langchain_community.retrievers import BM25Retriever
 from langchain_classic.retrievers import EnsembleRetriever
 from langchain_google_genai.chat_models import GoogleAPIError
+import glob
+from sentence_transformers import CrossEncoder
+from langchain_core.runnables import RunnableLambda
 import os
 
 load_dotenv()
@@ -20,7 +23,9 @@ llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", timeout=30, max_retr
 embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
 #  LOAD PDF AND SPLIT INTO CHUNKS 
-docs = PyPDFLoader("data/paper.pdf").load()
+docs = []
+for path in sorted(glob.glob("data/*.pdf")):
+    docs.extend(PyPDFLoader(path).load())  # metadata keeps the file name in "source"
 chunks = RecursiveCharacterTextSplitter(
     chunk_size=1000, chunk_overlap=200
 ).split_documents(docs)
@@ -32,13 +37,24 @@ else:
     vectorstore = Chroma.from_documents(chunks, embeddings, persist_directory="./chroma_db")
 
 #  RETRIEVE WITH HYBRID SEARCH: keywords (BM25) + meaning (vectors) 
-vector_retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
+vector_retriever = vectorstore.as_retriever(search_kwargs={"k": 10})
 bm25_retriever = BM25Retriever.from_documents(chunks)
-bm25_retriever.k = 4
-retriever = EnsembleRetriever(
+bm25_retriever.k = 10
+hybrid_retriever = EnsembleRetriever(
     retrievers=[bm25_retriever, vector_retriever],
     weights=[0.5, 0.5],
 )
+
+# Reranker: a small free local model that scores each (question, chunk) pair
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+def rerank(query):
+    candidates = hybrid_retriever.invoke(query)        # up to ~20 chunks
+    scores = reranker.predict([(query, d.page_content) for d in candidates])
+    ranked = sorted(zip(scores, candidates), key=lambda x: x[0], reverse=True)
+    return [d for _, d in ranked[:4]]                  # keep the best 4
+
+retriever = RunnableLambda(rerank)
 
 #  REWRITE CHAIN: turns follow-up questions into standalone ones 
 rewrite_prompt = ChatPromptTemplate.from_messages([
@@ -84,8 +100,8 @@ if __name__ == "__main__":
             continue
 
         print(answer)
-        pages = sorted({d.metadata.get("page", 0) + 1 for d in docs})
-        print(f"\nSources: pages {pages}")
+        sources = sorted({f"{os.path.basename(d.metadata.get('source', '?'))} p.{d.metadata.get('page', 0) + 1}" for d in docs})
+        print(f"\nSources: {sources}")
 
         history.append(HumanMessage(q))
         history.append(AIMessage(answer))

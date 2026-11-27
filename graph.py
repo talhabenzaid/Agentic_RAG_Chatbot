@@ -3,6 +3,7 @@ from langgraph.graph import StateGraph, START, END
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from main import retriever, llm, answer_chain, format_docs
+import os
 
 
 # STATE: the shared data passed between nodes
@@ -22,7 +23,7 @@ grade_chain = ChatPromptTemplate.from_messages([
 ]) | llm | StrOutputParser()
 
 rewrite_chain = ChatPromptTemplate.from_messages([
-    ("system", "The paper is 'Attention Is All You Need' (Transformer). Rewrite the question as a short search query about the SAME topic, using different keywords than the previous query. Never change the topic. Return only the query."),
+    ("system", "Rewrite the question as a short search query about the SAME topic, using different keywords than the previous query. Never change the topic. Return only the query."),
     ("human", "Question: {question}\nPrevious query: {query}"),
 ]) | llm | StrOutputParser()
 
@@ -98,5 +99,5 @@ if __name__ == "__main__":
             print(f"\nModel error, try again: {str(e)[:100]}")
             continue
         print("\n" + result["answer"])
-        pages = sorted({d.metadata.get("page", 0) + 1 for d in result["docs"]})
-        print(f"\nSources: pages {pages}")
+        sources = sorted({f"{os.path.basename(d.metadata.get('source', '?'))} p.{d.metadata.get('page', 0) + 1}" for d in result["docs"]})
+        print(f"\nSources: {sources}")
