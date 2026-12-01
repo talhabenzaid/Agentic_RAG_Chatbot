@@ -1,16 +1,20 @@
 import os
 from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate , MessagesPlaceholder
 from langchain_core.output_parsers import StrOutputParser
 from main import retriever, llm, answer_chain, format_docs
 from graph import grade_chain, rewrite_chain
-
+import sqlite3
+import uuid
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langchain_core.messages import HumanMessage, AIMessage
 
 # STATE
 class State(TypedDict):
-    question: str   
-    plan: list      # sub-questions to search (empty = small talk)
+    question: str
+    history: list
+    plan: list
     docs: list
     context: str
     answer: str
@@ -20,12 +24,13 @@ class State(TypedDict):
 plan_chain = ChatPromptTemplate.from_messages([
     ("system",
      "You route questions for a chatbot that answers from documents.\n"
+     "Use the chat history to make each query standalone (replace 'it', 'that', etc.).\n"
      "- If the message is a greeting, thanks, or small talk, reply with exactly: CHAT\n"
-     "- Otherwise reply with 1 search query per line (max 3).\n"
-     "  Use 1 line for a simple question.\n"
-     "  Use one line per part for comparisons or multi-part questions.\n"
+     "- Otherwise reply with 1 search query per line (max 2).\n"
+     "  Use 1 line for a simple question, one line per part for comparisons.\n"
      "Never add queries about topics the user did not mention.\n"
      "Return only CHAT or the query lines, nothing else."),
+    MessagesPlaceholder("history"),
     ("human", "{question}"),
 ]) | llm | StrOutputParser()
 
@@ -37,15 +42,15 @@ chat_chain = ChatPromptTemplate.from_messages([
 
 # NODES
 def plan(state: State):
-    out = plan_chain.invoke({"question": state["question"]}).strip()
+    out = plan_chain.invoke({"question": state["question"], "history": state.get("history", [])}).strip()
     if out.upper().startswith("CHAT") or not out:
         return {"plan": []}
     queries = [l.strip("-*0123456789.) ").strip() for l in out.splitlines() if l.strip()]
-    return {"plan": querie[:2] or [state["question"]]}
+    return {"plan": queries[:2] or [state["question"]]}
 
 
 def chat(state: State):
-    return {"answer": chat_chain.invoke({"question": stnate["question"]}), "docs": []}
+    return {"answer": chat_chain.invoke({"question": state["question"]}), "docs": []}
 
 
 def research(state: State):
@@ -76,10 +81,14 @@ def research(state: State):
 def answer(state: State):
     ans = answer_chain.invoke({
         "context": state["context"],
-        "history": [],
+        "history": state.get("history", []),
         "question": state["question"],
     })
     return {"answer": ans}
+
+def remember(state: State):
+    history = state.get("history", []) + [HumanMessage(state["question"]), AIMessage(state["answer"])]
+    return {"history": history[-8:]}   # keep the last 4 exchanges
 
 
 # ROUTE
@@ -93,22 +102,28 @@ builder.add_node("plan", plan)
 builder.add_node("chat", chat)
 builder.add_node("research", research)
 builder.add_node("answer", answer)
+builder.add_node("remember", remember)
 
 builder.add_edge(START, "plan")
 builder.add_conditional_edges("plan", route, {"research": "research", "chat": "chat"})
 builder.add_edge("research", "answer")
-builder.add_edge("answer", END)
-builder.add_edge("chat", END)
+builder.add_edge("answer", "remember")
+builder.add_edge("chat", "remember")
+builder.add_edge("remember", END)
 
-final_graph = builder.compile()
+conn = sqlite3.connect("memory.db", check_same_thread=False)
+final_graph = builder.compile(checkpointer=SqliteSaver(conn))
 
 
-def ask_final(q: str):
-    return final_graph.invoke({"question": q, "plan": [], "docs": [], "context": "", "answer": ""})
+def ask_final(q: str, thread_id: str | None = None):
+    thread_id = thread_id or str(uuid.uuid4())   # no id = fresh conversation (eval and judge)
+    config = {"configurable": {"thread_id": thread_id}}
+    return final_graph.invoke({"question": q}, config)
 
 
 # CHAT LOOP
 if __name__ == "__main__":
+    session = input("Session name (same name = same memory): ").strip() or "default"
     while True:
         q = input("\nAsk (or 'exit'): ")
         if q.lower() == "exit":
@@ -116,7 +131,7 @@ if __name__ == "__main__":
         if not q.strip():
             continue
         try:
-            result = ask_final(q)
+            result = ask_final(q, session)
         except Exception as e:
             print(f"\nModel error, try again: {str(e)[:100]}")
             continue

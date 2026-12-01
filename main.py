@@ -76,6 +76,23 @@ answer_chain = answer_prompt | llm | StrOutputParser()
 def format_docs(docs):
     return "\n\n".join(d.page_content for d in docs)
 
+def add_pdf(path):
+    """Add one PDF to the live index (Chroma + BM25)."""
+    global chunks, bm25_retriever, hybrid_retriever
+    new_docs = PyPDFLoader(path).load()
+    new_chunks = RecursiveCharacterTextSplitter(
+        chunk_size=1000, chunk_overlap=200
+    ).split_documents(new_docs)
+    vectorstore.add_documents(new_chunks)
+    chunks = chunks + new_chunks
+    bm25_retriever = BM25Retriever.from_documents(chunks)
+    bm25_retriever.k = 10
+    hybrid_retriever = EnsembleRetriever(
+        retrievers=[bm25_retriever, vector_retriever],
+        weights=[0.5, 0.5],
+    )
+    return len(new_chunks)
+
 #  CHAT LOOP: rewrite -> retrieve -> answer -> show sources -> save history 
 if __name__ == "__main__":
     history = []
